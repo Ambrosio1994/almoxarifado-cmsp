@@ -22,6 +22,7 @@ O sistema reúne processos, fornecedores, materiais, documentos, entregas, obser
 - Envio de notificações por e-mail.
 - Histórico de envios com idempotência, tentativas e registro de erros.
 - Auditoria das alterações realizadas pela API.
+- Importação de novos empenhos pela API do Portal da Transparência (rotina diária automática às 08:00 para o dia anterior e hoje, além de busca manual por intervalo de datas), com filtro por observação (`CMSP`), deduplicação e trilha de auditoria.
 - Autenticação por sessão com cookies `HttpOnly`.
 - Endpoints de saúde para monitoramento da aplicação.
 
@@ -60,6 +61,7 @@ almoxarifado-cmsp/
 ├── src/
 │   ├── db/               # Conexão e acesso ao PostgreSQL
 │   ├── domain/           # Regras de negócio
+│   ├── integrations/     # Integrações externas (ex.: API do Portal da Transparência)
 │   ├── repositories/     # Persistência e consultas
 │   ├── uploads/          # Backends e validações de armazenamento
 │   ├── server.js         # Servidor da aplicação
@@ -79,7 +81,8 @@ Antes de iniciar, instale:
 Para recursos opcionais, também será necessário configurar:
 
 - uma conta SMTP para envio de e-mails;
-- credenciais OAuth 2.0 do Google, quando o backend de arquivos for o Google Drive.
+- credenciais OAuth 2.0 do Google, quando o backend de arquivos for o Google Drive;
+- chave de acesso (`chave-api-dados`) da API do Portal da Transparência e código SIAFI da UG, para importação automática/manual de empenhos.
 
 ## Instalação local
 
@@ -206,6 +209,23 @@ Para validar a integração:
 npm run google:check
 npm run drive:check
 ```
+
+### Portal da Transparência (importação de empenhos)
+
+```env
+PORTAL_TRANSPARENCIA_API_KEY=sua-chave-da-api
+PORTAL_TRANSPARENCIA_UG=160000
+PORTAL_TRANSPARENCIA_GESTAO=00001
+PORTAL_TRANSPARENCIA_OBSERVACAO_FILTER=CMSP
+PORTAL_TRANSPARENCIA_SYNC_HOUR=8
+PORTAL_TRANSPARENCIA_SYNC_MINUTE=0
+```
+
+Quando `PORTAL_TRANSPARENCIA_API_KEY` e `PORTAL_TRANSPARENCIA_UG` (6 dígitos) estão configuradas:
+
+- uma rotina automática executa todos os dias no horário configurado (padrão `08:00` em `APP_TIME_ZONE`) consultando o intervalo **dia anterior e hoje**;
+- usuários com perfil `admin` ou `almoxarifado` podem acionar **Buscar novos empenhos** na tela de Empenhos escolhendo data de início e fim;
+- somente empenhos novos da espécie original (incluindo `"Não se aplica"` retornado pela API) cuja observação contenha o termo configurado (padrão `CMSP`) são importados, sem duplicar registros já cadastrados.
 
 ## Testes e validações
 
