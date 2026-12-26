@@ -36,6 +36,7 @@ const state = {
   dashboardMetrics: {},
   dashboardCharts: { execucaoMensal: [], distribuicaoStatus: [] },
   dashboardYears: [],
+  dashboardLoaded: false,
   allProcesses: [],
   processesLoaded: false,
   processesLoading: null,
@@ -169,9 +170,17 @@ const commitmentNumberPreview = document.querySelector("#commitmentNumberPreview
 const processDialog = document.querySelector("#processDialog");
 const processDialogTitle = document.querySelector("#processDialogTitle");
 const newProcessButton = document.querySelector("#newProcessButton");
+const syncPortalProcessesButton = document.querySelector("#syncPortalProcessesButton");
 const downloadProcessesButton = document.querySelector("#downloadProcessesButton");
 const processExportDialog = document.querySelector("#processExportDialog");
 const processExportChoices = document.querySelectorAll("[data-process-export-format]");
+const portalSyncDialog = document.querySelector("#portalSyncDialog");
+const portalSyncForm = document.querySelector("#portalSyncForm");
+const portalSyncStartDate = document.querySelector("#portalSyncStartDate");
+const portalSyncEndDate = document.querySelector("#portalSyncEndDate");
+const portalSyncSubmitButton = document.querySelector("#portalSyncSubmitButton");
+const cancelPortalSync = document.querySelector("#cancelPortalSync");
+const portalSyncMessage = document.querySelector("#portalSyncMessage");
 const processThemeSlot = document.querySelector("#processThemeSlot");
 const materialsList = document.querySelector("#materialsList");
 const processAssociationMode = document.querySelector("#processAssociationMode");
@@ -617,6 +626,7 @@ function clearClientSession() {
     rollbackStatusDialog,
     cancelProcessDialog,
     processExportDialog,
+    portalSyncDialog,
     downloadDialog,
     documentPreviewDialog,
     documentMetadataDialog,
@@ -631,6 +641,7 @@ function clearClientSession() {
   deliveryForm?.reset();
   documentMetadataForm?.reset();
   supplierInfoForm?.reset();
+  portalSyncForm?.reset();
   resetApplicationData();
 }
 
@@ -640,6 +651,7 @@ function resetApplicationData() {
   state.dashboardMetrics = {};
   state.dashboardCharts = { execucaoMensal: [], distribuicaoStatus: [] };
   state.dashboardYears = [];
+  state.dashboardLoaded = false;
   state.allProcesses = [];
   state.processesLoaded = false;
   state.processesLoading = null;
@@ -809,6 +821,7 @@ function applyRoleVisibility() {
   document.querySelector('[data-section="audit"]')?.classList.toggle("hidden", !["admin", "auditor"].includes(role));
   document.querySelector('[data-detail-tab="emails"]')?.classList.toggle("hidden", !["admin", "auditor"].includes(role));
   newProcessButton?.classList.toggle("hidden", role === "auditor");
+  syncPortalProcessesButton?.classList.toggle("hidden", role === "auditor");
   observationForm?.classList.toggle("hidden", role === "auditor");
 }
 
@@ -841,10 +854,18 @@ function showAuthPanel(panel) {
   }
 }
 
+function initialBootSection() {
+  const route = parseAppRoute(window.location.pathname);
+  if (route.kind === "root") return resolveSectionAccess(savedActiveSection());
+  if (route.kind === "section") return resolveSectionAccess(route.section);
+  return "";
+}
+
 async function boot() {
+  const shouldPreloadDashboard = initialBootSection() === "dashboard";
   const [meta] = await Promise.all([
     api("/api/meta"),
-    loadDashboardData(savedDashboardYear())
+    shouldPreloadDashboard ? loadDashboardData(savedDashboardYear()) : Promise.resolve(null)
   ]);
   state.meta = meta;
   fillSelect(statusFilter, state.meta.status, "Todos os status");
@@ -865,6 +886,7 @@ async function loadDashboardData(year = state.dashboardYear) {
   state.dashboardCharts = normalized.charts;
   state.dashboardYears = normalized.anos;
   state.dashboardYear = String(normalized.ano);
+  state.dashboardLoaded = true;
   return normalized;
 }
 
@@ -1228,6 +1250,8 @@ function invalidateProcessCaches() {
   allProcessesRefreshSequence += 1;
   state.processesLoaded = false;
   state.processesLoading = null;
+  state.suppliersLoaded = false;
+  state.suppliersLoading = null;
   processPageRefreshController?.abort();
   processPageRefreshSequence += 1;
   state.processPageLoading = null;
@@ -1642,6 +1666,74 @@ processForm.addEventListener("submit", async (event) => {
 
 document.querySelector("#clearForm").addEventListener("click", () => clearForm({ preserveIdentity: true }));
 newProcessButton.addEventListener("click", () => openProcessDialog());
+syncPortalProcessesButton?.addEventListener("click", () => openPortalSyncDialog());
+cancelPortalSync?.addEventListener("click", () => portalSyncDialog?.close());
+portalSyncForm?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (portalSyncMessage) portalSyncMessage.textContent = "";
+  const dataInicio = String(portalSyncStartDate?.value || "").trim();
+  const dataFim = String(portalSyncEndDate?.value || "").trim();
+  if (!dataInicio || !dataFim) {
+    if (portalSyncMessage) portalSyncMessage.textContent = "Informe a data inicial e a data final.";
+    return;
+  }
+  if (dataInicio > dataFim) {
+    if (portalSyncMessage) portalSyncMessage.textContent = "A data inicial não pode ser posterior à data final.";
+    return;
+  }
+  setButtonBusy(portalSyncSubmitButton, true, "Buscando...");
+  try {
+    const result = await api("/api/integrations/portal-transparencia/sync", {
+      method: "POST",
+      body: JSON.stringify({ dataInicio, dataFim })
+    });
+    portalSyncDialog?.close();
+    const consultados = Number(result?.consultados || 0);
+    const importados = Number(result?.importados || 0);
+    const duplicados = Number(result?.ignoradosDuplicados || 0);
+    const outros = Number(result?.ignoradosOutros || 0);
+    const noticeMessage = importados > 0
+      ? `${importados} novo(s) empenho(s) importado(s) do Portal da Transparência (${consultados} consultado(s), ${duplicados} duplicado(s), ${outros} ignorado(s)).`
+      : `Nenhum novo empenho para importar no período (${consultados} consultado(s), ${duplicados} já cadastrado(s), ${outros} ignorado(s)).`;
+    if (importados > 0) {
+      await refreshAfterMutation("Os novos empenhos foram importados");
+    }
+    showAppNotice(noticeMessage);
+  } catch (error) {
+    if (error?.name === "AbortError") return;
+    if (portalSyncMessage) {
+      portalSyncMessage.textContent = error?.message || "Não foi possível consultar o Portal da Transparência.";
+    }
+  } finally {
+    setButtonBusy(portalSyncSubmitButton, false);
+  }
+});
+
+function formatLocalIsoDate(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function openPortalSyncDialog() {
+  if (!portalSyncDialog) return;
+  const now = new Date();
+  const today = formatLocalIsoDate(now);
+  const yesterdayDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const yesterday = formatLocalIsoDate(yesterdayDate);
+  if (portalSyncStartDate) {
+    portalSyncStartDate.max = today;
+    portalSyncStartDate.value = yesterday;
+  }
+  if (portalSyncEndDate) {
+    portalSyncEndDate.max = today;
+    portalSyncEndDate.value = today;
+  }
+  if (portalSyncMessage) portalSyncMessage.textContent = "";
+  if (!portalSyncDialog.open) portalSyncDialog.showModal();
+}
+
 downloadProcessesButton?.addEventListener("click", () => {
   if (!processExportDialog?.open) processExportDialog?.showModal();
 });
@@ -3921,7 +4013,17 @@ function activateSectionShell(section) {
   state.selectedProcess = null;
 }
 
-function renderDashboardView() {
+async function renderDashboardView() {
+  if (!state.dashboardLoaded) {
+    dashboardView.innerHTML = '<p class="empty-state" role="status">Carregando gráficos...</p>';
+    try {
+      await loadDashboardData(savedDashboardYear());
+    } catch (error) {
+      if (error?.name === "AbortError") return;
+      dashboardView.innerHTML = `<p class="empty-state" role="alert">Não foi possível carregar os gráficos: ${escapeHtml(error?.message || "erro inesperado")}</p>`;
+      return;
+    }
+  }
   const charts = state.dashboardCharts;
   dashboardView.innerHTML = `
     <div class="content-header">
@@ -4274,9 +4376,9 @@ function canRemoveDocumentInUi(processo, documentKey) {
 }
 
 async function renderSuppliersView() {
-  if (!state.suppliersLoaded || !state.processesLoaded) {
+  if (!state.suppliersLoaded) {
     suppliersView.innerHTML = '<p class="empty-state">Carregando fornecedores...</p>';
-    await Promise.all([ensureSuppliersLoaded(), ensureProcessesLoaded()]);
+    await ensureSuppliersLoaded();
   }
   const suppliers = supplierDirectory();
   const query = state.supplierSearch.trim();
@@ -4315,9 +4417,18 @@ async function renderSuppliersView() {
     });
   }, 160));
   suppliersView.querySelectorAll("[data-supplier-history]").forEach((button) => {
-    button.addEventListener("click", () => {
-      state.supplierHistory = state.supplierHistory === button.dataset.supplierHistory ? "" : button.dataset.supplierHistory;
-      renderSuppliersView();
+    button.addEventListener("click", async () => {
+      const nextKey = state.supplierHistory === button.dataset.supplierHistory ? "" : button.dataset.supplierHistory;
+      state.supplierHistory = nextKey;
+      if (nextKey && !state.processesLoaded) {
+        button.disabled = true;
+        try {
+          await ensureProcessesLoaded();
+        } finally {
+          button.disabled = false;
+        }
+      }
+      await renderSuppliersView();
     });
   });
   suppliersView.querySelectorAll("[data-supplier-info]").forEach((button) => {
@@ -4523,6 +4634,7 @@ async function loadAuditData(force = false) {
 
 async function renderSettingsView(message = "", messageType = "success") {
   const isAdmin = currentUser?.role === "admin";
+  const needsDashboardYears = !state.dashboardLoaded && !state.dashboardYears.length;
   if (isAdmin && !state.settings) {
     settingsView.innerHTML = `
       ${renderAccountSettings()}
@@ -4556,6 +4668,13 @@ async function renderSettingsView(message = "", messageType = "success") {
     ` : ""}
   `;
   bindSettingsHandlers();
+  if (needsDashboardYears) {
+    void loadDashboardData(savedDashboardYear()).then((loaded) => {
+      if (!loaded || state.activeSection !== "settings") return;
+      const yearSelect = settingsView.querySelector("#settingsDashboardYear");
+      if (yearSelect) yearSelect.innerHTML = dashboardYearOptions(state.dashboardYear);
+    }).catch(() => {});
+  }
 }
 
 function renderAccountSettings() {

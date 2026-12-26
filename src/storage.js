@@ -180,23 +180,117 @@ export async function readProcessById(processId) {
   return result.rows[0] ? deserializeRecord(result.rows[0]) : null;
 }
 
-export async function readSuppliersStore() {
-  if (!(await requireConfiguredDatabase())) return readStore();
-  const suppliers = await query(`
-    SELECT data
-    FROM app_suppliers
-    ORDER BY COALESCE(updated_at, created_at) DESC, id DESC
-  `);
-  return { ...emptyStore(), fornecedores: suppliers.rows.map(deserializeRecord) };
+export async function readSuppliersStore({ includeProcessSuppliers = false } = {}) {
+  if (!(await requireConfiguredDatabase())) {
+    const store = await readStore();
+    if (!includeProcessSuppliers) return store;
+    return {
+      ...store,
+      fornecedores: mergeProcessSuppliers(store.fornecedores, activeProcessSuppliersFromList(store.processos))
+    };
+  }
+  if (!includeProcessSuppliers) {
+    const suppliers = await query(`
+      SELECT data
+      FROM app_suppliers
+      ORDER BY COALESCE(updated_at, created_at) DESC, id DESC
+    `);
+    return { ...emptyStore(), fornecedores: suppliers.rows.map(deserializeRecord) };
+  }
+  const [suppliers, processSuppliers] = await Promise.all([
+    query(`
+      SELECT data
+      FROM app_suppliers
+      ORDER BY COALESCE(updated_at, created_at) DESC, id DESC
+    `),
+    query(`
+      SELECT DISTINCT
+        NULLIF(btrim(data->>'fornecedor'), '') AS razao_social,
+        NULLIF(btrim(data->>'cnpj'), '') AS cnpj
+      FROM app_processes
+      WHERE COALESCE((data->>'inativo')::boolean, false) = false
+        AND NULLIF(btrim(data->>'fornecedor'), '') IS NOT NULL
+    `)
+  ]);
+  return {
+    ...emptyStore(),
+    fornecedores: mergeProcessSuppliers(
+      suppliers.rows.map(deserializeRecord),
+      processSuppliers.rows.map((row) => ({ razaoSocial: row.razao_social, cnpj: row.cnpj || "" }))
+    )
+  };
 }
 
-export async function readAuditStore() {
-  if (!(await requireConfiguredDatabase())) return readStore();
-  const audit = await query(`
-    SELECT data
-    FROM app_process_audit
-    ORDER BY created_at DESC, id DESC
-  `);
+function normalizeSupplierLookupKey(value = "") {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function activeProcessSuppliersFromList(processos = []) {
+  return (Array.isArray(processos) ? processos : [])
+    .filter((processo) => processo && !processo.inativo && String(processo.fornecedor || "").trim())
+    .map((processo) => ({
+      razaoSocial: String(processo.fornecedor || "").trim(),
+      cnpj: String(processo.cnpj || "").trim()
+    }));
+}
+
+function mergeProcessSuppliers(registered = [], fromProcesses = []) {
+  const result = Array.isArray(registered) ? registered.map((supplier) => ({ ...supplier })) : [];
+  const byKey = new Map();
+  for (const supplier of result) {
+    const key = normalizeSupplierLookupKey(supplier?.razaoSocial || supplier?.nome);
+    if (key && !byKey.has(key)) byKey.set(key, supplier);
+  }
+  for (const candidate of fromProcesses) {
+    const razaoSocial = String(candidate?.razaoSocial || "").trim();
+    const key = normalizeSupplierLookupKey(razaoSocial);
+    if (!key) continue;
+    const candidateCnpj = String(candidate?.cnpj || "").trim();
+    const existing = byKey.get(key);
+    if (existing) {
+      if (!String(existing.cnpj || "").trim() && candidateCnpj) {
+        existing.cnpj = candidateCnpj;
+      }
+      continue;
+    }
+    const entry = {
+      razaoSocial,
+      cnpj: candidateCnpj,
+      emails: [],
+      telefones: [],
+      enderecos: []
+    };
+    byKey.set(key, entry);
+    result.push(entry);
+  }
+  return result;
+}
+
+export async function readAuditStore({ limit } = {}) {
+  const parsedLimit = Number.isInteger(Number(limit)) && Number(limit) > 0
+    ? Math.min(1000, Number(limit))
+    : null;
+  if (!(await requireConfiguredDatabase())) {
+    const store = await readStore();
+    if (!parsedLimit) return store;
+    return { ...store, auditoria: store.auditoria.slice(0, parsedLimit) };
+  }
+  const audit = parsedLimit
+    ? await query(`
+      SELECT data
+      FROM app_process_audit
+      ORDER BY created_at DESC, id DESC
+      LIMIT $1
+    `, [parsedLimit])
+    : await query(`
+      SELECT data
+      FROM app_process_audit
+      ORDER BY created_at DESC, id DESC
+    `);
   return { ...emptyStore(), auditoria: audit.rows.map(deserializeRecord) };
 }
 
@@ -238,7 +332,7 @@ export async function readProcessesSnapshot() {
 export async function readDashboardAggregates(year) {
   if (!(await requireConfiguredDatabase())) return null;
   const selectedYear = Number.isInteger(Number(year)) ? Number(year) : null;
-  const result = await readTransaction(async (client) => client.query(DASHBOARD_AGGREGATES_SQL, [selectedYear]));
+  const result = await query(DASHBOARD_AGGREGATES_SQL, [selectedYear]);
   return deserializeDashboardAggregates(result.rows[0]);
 }
 

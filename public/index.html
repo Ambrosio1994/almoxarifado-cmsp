@@ -127,6 +127,7 @@
               </div>
               <div class="process-header-actions">
                 <span class="process-theme-slot" id="processThemeSlot"></span>
+                <button type="button" class="secondary" id="syncPortalProcessesButton">Buscar novos empenhos</button>
                 <button type="button" class="secondary" id="downloadProcessesButton">Download</button>
                 <button type="button" id="newProcessButton">+ Novo</button>
               </div>
@@ -542,6 +543,27 @@
           <span>Dados separados por vírgulas para importação.</span>
         </button>
       </div>
+    </dialog>
+
+    <dialog id="portalSyncDialog" class="small-dialog" aria-labelledby="portalSyncDialogTitle" aria-describedby="portalSyncDialogDescription">
+      <form method="dialog" class="dialog-header">
+        <strong id="portalSyncDialogTitle">Buscar novos empenhos</strong>
+        <button type="submit" class="secondary">Fechar</button>
+      </form>
+      <form id="portalSyncForm" class="process-form" novalidate>
+        <p class="selected-file" id="portalSyncDialogDescription">Consulte o Portal da Transparência no período informado. Somente empenhos originais novos cuja observação contenha "CMSP" serão importados com status "Enviado para SALC".</p>
+        <label>Data inicial
+          <input type="date" name="dataInicio" id="portalSyncStartDate" required>
+        </label>
+        <label>Data final
+          <input type="date" name="dataFim" id="portalSyncEndDate" required>
+        </label>
+        <div class="actions">
+          <button type="submit" id="portalSyncSubmitButton">Buscar empenhos</button>
+          <button type="button" class="secondary" id="cancelPortalSync">Cancelar</button>
+        </div>
+        <p class="form-message" id="portalSyncMessage" role="alert" aria-live="assertive"></p>
+      </form>
     </dialog>
 
     <dialog id="downloadDialog" class="small-dialog" aria-labelledby="downloadDialogTitle">

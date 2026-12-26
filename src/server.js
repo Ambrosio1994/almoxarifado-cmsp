@@ -97,6 +97,15 @@ import {
   openRegularFileNoFollow,
   UnsafeFilePathError
 } from "./security/private-files.js";
+import {
+  defaultAutomatedDateRange,
+  fetchEmpenhosPorPeriodo,
+  isOriginalEmpenhoDocument,
+  mapPortalDocumentToProcessInput,
+  matchesObservacaoFilter,
+  nextDailyRunTarget,
+  resolvePortalTransparenciaConfig
+} from "./integrations/portal-transparencia.js";
 
 // Declared before any top-level initialization. The logger functions below are
 // hoisted and may run during module evaluation (e.g. startApplication()), so this
@@ -156,7 +165,7 @@ const ADMIN_MAX_BODY_BYTES = Math.min(
 );
 const LOGIN_SCRYPT_CONCURRENCY = positiveRuntimeInteger(process.env.LOGIN_SCRYPT_CONCURRENCY, 4);
 const LOGIN_SCRYPT_MAX_QUEUE = positiveRuntimeInteger(process.env.LOGIN_SCRYPT_MAX_QUEUE, 16);
-const DASHBOARD_CACHE_TTL_MS = positiveRuntimeInteger(process.env.DASHBOARD_CACHE_TTL_MS, 5_000);
+const DASHBOARD_CACHE_TTL_MS = positiveRuntimeInteger(process.env.DASHBOARD_CACHE_TTL_MS, 60_000);
 const MAX_UPLOAD_BYTES = positiveRuntimeInteger(process.env.MAX_UPLOAD_BYTES, 15 * 1024 * 1024);
 const MAX_PROCESS_UPLOAD_BYTES = positiveRuntimeInteger(process.env.MAX_PROCESS_UPLOAD_BYTES, 75 * 1024 * 1024);
 const MAX_TEMPLATE_UPLOAD_BYTES = positiveRuntimeInteger(process.env.MAX_TEMPLATE_UPLOAD_BYTES, 50 * 1024 * 1024);
@@ -201,6 +210,18 @@ const emailSchedulerState = {
   lastRunStartedAt: null,
   lastSuccessAt: null,
   lastErrorAt: null,
+  consecutiveErrors: 0
+};
+let portalSchedulerRunning = false;
+let portalSchedulerTimeout;
+let portalSyncPromise;
+const portalSchedulerState = {
+  startedAt: null,
+  nextRunAt: null,
+  lastRunStartedAt: null,
+  lastSuccessAt: null,
+  lastErrorAt: null,
+  lastSummary: null,
   consecutiveErrors: 0
 };
 let maintenanceInterval;
@@ -332,7 +353,7 @@ function invalidateUploadReferenceCache() {
   uploadReferenceCache.pending = null;
 }
 
-async function readDashboardSnapshot() {
+async function readDashboardSnapshot(requestedYear) {
   const revision = await readStoreRevision();
   const now = Date.now();
   if (dashboardCache.value && dashboardCache.revision === revision && dashboardCache.expiresAt > now) {
@@ -341,13 +362,14 @@ async function readDashboardSnapshot() {
   if (dashboardCache.pending?.revision === revision) return dashboardCache.pending.promise;
 
   const generation = dashboardCache.generation;
-  const defaultDashboardYear = new Date().getFullYear();
+  const parsedRequestedYear = /^\d{4}$/.test(String(requestedYear || "").trim()) ? Number(requestedYear) : null;
+  const initialYear = parsedRequestedYear || new Date().getFullYear();
   const promise = (databaseConfigured()
-    ? readDashboardAggregates(defaultDashboardYear).then((aggregates) => ({
+    ? readDashboardAggregates(initialYear).then((aggregates) => ({
       revision,
       databaseAggregates: true,
       anos: aggregates.anos,
-      aggregates: new Map([[String(defaultDashboardYear), {
+      aggregates: new Map([[String(initialYear), {
         metrics: aggregates.metrics,
         charts: aggregates.charts
       }]])
@@ -605,6 +627,7 @@ async function startApplication() {
   if (!uploadStorageCheckOnly) {
     await measureStartupStage("scheduler_initialized", () => {
       startEmailScheduler();
+      startPortalTransparenciaScheduler();
       startMaintenance();
     });
     logStartupReady({
@@ -944,8 +967,25 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  if (req.method === "GET" && url.pathname === "/api/integrations/portal-transparencia/status") {
+    sendJson(res, 200, portalTransparenciaStatusPayload());
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/integrations/portal-transparencia/sync") {
+    const body = await readJson(req, ADMIN_MAX_BODY_BYTES);
+    const result = await syncPortalTransparenciaEmpenhos({
+      dataInicio: body?.dataInicio,
+      dataFim: body?.dataFim,
+      actor: auditActor,
+      source: "manual"
+    });
+    sendJson(res, 200, result);
+    return;
+  }
+
   if (req.method === "GET" && url.pathname.startsWith("/api/dashboard")) {
-    const snapshot = await readDashboardSnapshot();
+    const snapshot = await readDashboardSnapshot(url.searchParams.get("ano"));
     const anos = snapshot.anos;
     const year = resolveDashboardYear(url.searchParams.get("ano"), anos);
     const dashboard = await dashboardSnapshotForYear(snapshot, year);
@@ -1020,13 +1060,18 @@ async function handleApi(req, res, url) {
   // Query only their own collection when PostgreSQL is active so large process
   // and document histories do not delay the Suppliers and Audit screens.
   if (req.method === "GET" && url.pathname === "/api/suppliers") {
-    const store = await readSuppliersStore();
+    const includeProcessSuppliers = url.searchParams.get("includeFromProcesses") !== "false";
+    const store = await readSuppliersStore({ includeProcessSuppliers });
     sendJson(res, 200, store.fornecedores);
     return;
   }
 
   if (req.method === "GET" && url.pathname === "/api/audit") {
-    const store = await readAuditStore();
+    const limitParam = String(url.searchParams.get("limit") || "").trim();
+    const limit = /^\d+$/.test(limitParam) && Number(limitParam) > 0
+      ? Math.min(1000, Number(limitParam))
+      : undefined;
+    const store = await readAuditStore({ limit });
     sendJson(res, 200, store.auditoria);
     return;
   }
@@ -3262,6 +3307,231 @@ function ageInMilliseconds(timestamp, now = Date.now()) {
   return Math.max(0, now - parsed);
 }
 
+function startPortalTransparenciaScheduler() {
+  if (portalSchedulerRunning) return;
+  const config = resolvePortalTransparenciaConfig(process.env);
+  if (!config.configured) {
+    logInfo("portal_transparencia_scheduler_inactive", {
+      reason: "Integracao Portal da Transparencia nao configurada."
+    });
+    return;
+  }
+  portalSchedulerRunning = true;
+  portalSchedulerState.startedAt = new Date().toISOString();
+  scheduleNextPortalTransparenciaRun(config);
+}
+
+function scheduleNextPortalTransparenciaRun(
+  config = resolvePortalTransparenciaConfig(process.env),
+  { minLeadMs = 0 } = {}
+) {
+  if (!portalSchedulerRunning) return;
+  const { nextRunAt, delayMs } = nextDailyRunTarget(
+    new Date(),
+    config.syncHour,
+    config.syncMinute,
+    APP_TIME_ZONE,
+    { minLeadMs }
+  );
+  portalSchedulerState.nextRunAt = nextRunAt;
+  portalSchedulerTimeout = setTimeout(async () => {
+    portalSchedulerState.lastRunStartedAt = new Date().toISOString();
+    try {
+      const range = defaultAutomatedDateRange(new Date(), APP_TIME_ZONE);
+      const summary = await syncPortalTransparenciaEmpenhos({
+        ...range,
+        actor: { usuario: "Rotina Portal da Transparencia", usuarioEmail: "", usuarioId: "" },
+        source: "scheduled"
+      });
+      portalSchedulerState.lastSuccessAt = new Date().toISOString();
+      portalSchedulerState.lastSummary = summary;
+      portalSchedulerState.consecutiveErrors = 0;
+    } catch (error) {
+      portalSchedulerState.lastErrorAt = new Date().toISOString();
+      portalSchedulerState.consecutiveErrors += 1;
+      logError("portal_transparencia_scheduler_failed", { message: error.message });
+    } finally {
+      if (portalSchedulerRunning) {
+        const nextConfig = resolvePortalTransparenciaConfig(process.env);
+        scheduleNextPortalTransparenciaRun(nextConfig, { minLeadMs: 60_000 });
+      }
+    }
+  }, delayMs);
+  portalSchedulerTimeout.unref();
+}
+
+function portalTransparenciaStatusPayload(env = process.env) {
+  const config = resolvePortalTransparenciaConfig(env);
+  return {
+    configured: config.configured,
+    unidadeGestora: config.unidadeGestora,
+    gestao: config.gestao,
+    observacaoFilter: config.observacaoFilter,
+    syncHour: config.syncHour,
+    syncMinute: config.syncMinute,
+    timeZone: APP_TIME_ZONE,
+    maxRangeDays: config.maxRangeDays,
+    running: Boolean(portalSyncPromise),
+    scheduler: {
+      running: portalSchedulerRunning,
+      startedAt: portalSchedulerState.startedAt,
+      nextRunAt: portalSchedulerState.nextRunAt,
+      lastRunStartedAt: portalSchedulerState.lastRunStartedAt,
+      lastSuccessAt: portalSchedulerState.lastSuccessAt,
+      lastErrorAt: portalSchedulerState.lastErrorAt,
+      lastSummary: portalSchedulerState.lastSummary,
+      consecutiveErrors: Number(portalSchedulerState.consecutiveErrors || 0)
+    }
+  };
+}
+
+export async function syncPortalTransparenciaEmpenhos({
+  dataInicio,
+  dataFim,
+  actor = {},
+  source = "manual",
+  fetchImpl,
+  config,
+  now = new Date()
+} = {}) {
+  const resolvedConfig = config || resolvePortalTransparenciaConfig(process.env);
+  if (!resolvedConfig.configured) {
+    const error = new Error("Integracao com o Portal da Transparencia nao esta configurada. Defina PORTAL_TRANSPARENCIA_API_KEY e PORTAL_TRANSPARENCIA_UG.");
+    error.statusCode = 503;
+    throw error;
+  }
+  if (portalSyncPromise) {
+    const error = new Error("Ja existe uma consulta ao Portal da Transparencia em andamento. Aguarde a conclusao.");
+    error.statusCode = 409;
+    throw error;
+  }
+
+  const today = dateKeyInTimeZone(now, APP_TIME_ZONE);
+  const runPromise = (async () => {
+    const { documentos } = await fetchEmpenhosPorPeriodo({
+      dataInicio,
+      dataFim,
+      config: resolvedConfig,
+      fetchImpl,
+      today
+    });
+
+    const store = await readStore();
+    const initialStatus = "Enviado para SALC";
+    const seenCommitmentIds = new Set();
+    const createdProcessIds = [];
+    const createdAuditIds = [];
+    const empenhosImportados = [];
+    let originais = 0;
+    let importados = 0;
+    let ignoradosDuplicados = 0;
+    let ignoradosSemFiltroObservacao = 0;
+    let ignoradosOutros = 0;
+
+    for (const doc of documentos) {
+      if (!isOriginalEmpenhoDocument(doc)) {
+        ignoradosOutros += 1;
+        continue;
+      }
+      originais += 1;
+
+      if (!matchesObservacaoFilter(doc, resolvedConfig.observacaoFilter)) {
+        ignoradosSemFiltroObservacao += 1;
+        ignoradosOutros += 1;
+        continue;
+      }
+
+      const mapped = mapPortalDocumentToProcessInput(doc, { today });
+      mapped.numeroProcesso = normalizeProcessNumber(mapped.numeroProcesso);
+      const normalizedCommitment = normalizeProcessIdentifier(mapped.numeroEmpenho);
+      if (!normalizedCommitment) {
+        ignoradosOutros += 1;
+        continue;
+      }
+      if (seenCommitmentIds.has(normalizedCommitment) || duplicateProcessFields(store.processos, mapped)) {
+        ignoradosDuplicados += 1;
+        continue;
+      }
+      if (validateProcessBody(mapped)) {
+        ignoradosOutros += 1;
+        continue;
+      }
+
+      const input = sanitizeProcessInput(mapped);
+      const timestamp = new Date().toISOString();
+      const processo = {
+        id: crypto.randomUUID(),
+        ...input,
+        status: initialStatus,
+        documentos: {},
+        criadoEm: timestamp,
+        atualizadoEm: timestamp,
+        criadoPor: actor.usuario || "Portal da Transparencia",
+        criadoPorEmail: actor.usuarioEmail || "",
+        criadoPorId: actor.usuarioId || "",
+        versao: 1,
+        inativo: false
+      };
+      if (validateProcessForStatus(processo)) {
+        ignoradosOutros += 1;
+        continue;
+      }
+
+      seenCommitmentIds.add(normalizedCommitment);
+      store.processos.unshift(processo);
+      const siafiCode = String(doc.documento || doc.codigo || "").trim();
+      const creationAudit = createAuditEntry({
+        processoId: processo.id,
+        usuario: actor.usuario || "Portal da Transparencia",
+        usuarioEmail: actor.usuarioEmail || "",
+        usuarioId: actor.usuarioId || "",
+        acao: "Importacao Portal da Transparencia",
+        detalhes: `Empenho ${processo.numeroEmpenho} importado do Portal da Transparencia (UG ${resolvedConfig.unidadeGestora}, periodo ${dataInicio} a ${dataFim}${siafiCode ? `, documento ${siafiCode}` : ""}).`,
+        alteracoes: {
+          status: { anterior: null, novo: initialStatus }
+        }
+      });
+      store.auditoria.unshift(creationAudit);
+      createdProcessIds.push(processo.id);
+      createdAuditIds.push(creationAudit.id);
+      empenhosImportados.push(processo.numeroEmpenho);
+      importados += 1;
+    }
+
+    if (createdProcessIds.length > 0) {
+      await writeChangedProcesses(store, createdProcessIds, createdAuditIds);
+    }
+
+    const summary = {
+      ok: true,
+      source,
+      unidadeGestora: resolvedConfig.unidadeGestora,
+      gestao: resolvedConfig.gestao,
+      observacaoFilter: resolvedConfig.observacaoFilter,
+      dataInicio,
+      dataFim,
+      consultados: documentos.length,
+      originais,
+      importados,
+      ignoradosDuplicados,
+      ignoradosSemFiltroObservacao,
+      ignoradosOutros,
+      empenhosImportados
+    };
+    logInfo("portal_transparencia_sync_completed", summary);
+    return summary;
+  })();
+
+  portalSyncPromise = runPromise;
+  try {
+    return await runPromise;
+  } finally {
+    if (portalSyncPromise === runPromise) {
+      portalSyncPromise = undefined;
+    }
+  }
+}
+
 function startMaintenance() {
   cleanupExpiredSessions().catch((error) => logError("session_cleanup_failed", { message: error.message }));
   cleanupRateLimits().catch((error) => logError("rate_limit_cleanup_failed", { message: error.message }));
@@ -3275,14 +3545,19 @@ function startMaintenance() {
 async function gracefulShutdown(signal) {
   logInfo("shutdown_started", { signal });
   emailSchedulerRunning = false;
+  portalSchedulerRunning = false;
   clearTimeout(emailSchedulerTimeout);
   clearInterval(emailSchedulerInterval);
+  clearTimeout(portalSchedulerTimeout);
   clearInterval(maintenanceInterval);
   const forceExit = setTimeout(() => process.exit(1), 10_000);
   forceExit.unref();
   server.close(async () => {
     if (emailSchedulerPromise) {
       await emailSchedulerPromise.catch((error) => logError("email_shutdown_wait_failed", { message: error.message }));
+    }
+    if (portalSyncPromise) {
+      await portalSyncPromise.catch((error) => logError("portal_transparencia_shutdown_wait_failed", { message: error.message }));
     }
     await closePool().catch((error) => logError("database_close_failed", { message: error.message }));
     clearTimeout(forceExit);

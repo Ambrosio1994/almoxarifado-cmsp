@@ -21,6 +21,10 @@ export function validateProductionEnvironment() {
   paired("LOCAL_ADMIN_EMAIL", "LOCAL_ADMIN_PASSWORD");
   paired("GMAIL_USER", "GMAIL_APP_PASSWORD");
   paired("SMTP_USER", "SMTP_PASS");
+  paired("PORTAL_TRANSPARENCIA_API_KEY", "PORTAL_TRANSPARENCIA_UG");
+  if (process.env.PORTAL_TRANSPARENCIA_UG && !/^\d{6}$/.test(String(process.env.PORTAL_TRANSPARENCIA_UG).trim())) {
+    errors.push("PORTAL_TRANSPARENCIA_UG deve conter exatamente 6 digitos numericos.");
+  }
   errors.push(...validateAdminBootstrap(process.env));
   if (!(process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD) && !(process.env.SMTP_USER && process.env.SMTP_PASS)) {
     errors.push("Configure credenciais SMTP por GMAIL_USER/GMAIL_APP_PASSWORD ou SMTP_USER/SMTP_PASS.");
